@@ -1,5 +1,12 @@
 import { join, resolve } from "node:path";
-import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import {
+	resetCapabilitiesCache,
+	setCapabilities,
+	Text,
+	type TUI,
+	type TuiMouseEvent,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
@@ -621,6 +628,285 @@ describe("ToolExecutionComponent parity", () => {
 		const rendered = component.render(120).join("\n");
 		expect(stripAnsi(rendered)).toContain(error);
 		expect(rendered).toContain(theme.fg("toolOutput", error));
+	});
+
+	test("collapses to its header line after scrolling out, until clicked or expanded", () => {
+		const component = new ToolExecutionComponent(
+			"read",
+			"tool-scrolled-out",
+			{ path: "notes.txt" },
+			{},
+			createReadToolDefinition(process.cwd()),
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult(
+			{ content: [{ type: "text", text: "line 1\nline 2" }], details: undefined, isError: false },
+			false,
+		);
+		const width = 120;
+		const full = component.render(width);
+		// The collapsed header is rebuilt from the call line, so compare what is visible.
+		const header = stripAnsi(full.find((line) => stripAnsi(line).includes("notes.txt")) ?? "");
+		expect(header).toContain("notes.txt");
+		const visible = () => component.render(width).map((line) => stripAnsi(line));
+
+		expect(component.collapse(false)).toBe(full.length - 1);
+		expect(visible()).toEqual([header]);
+		expect(component.collapse(false)).toBe(0);
+		expect(component.collapse(true)).toBe(-1);
+		expect(visible()).toEqual(["", header]);
+		expect(component.collapse(false)).toBe(1);
+
+		component.setExpanded(true);
+		expect(stripAnsi(component.render(width).join("\n"))).toContain("line 2");
+		component.setExpanded(false);
+		expect(visible()).toEqual([header]);
+
+		const click: TuiMouseEvent = {
+			type: "click",
+			button: "left",
+			x: 2,
+			y: 0,
+			screenX: 2,
+			screenY: 0,
+			width,
+			height: 1,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			clickCount: 1,
+		};
+		expect(component.handleMouse(click)?.handled).toBe(true);
+		expect(component.render(width)).toEqual(full);
+		// An unexpanded read shows no output under its header, so a click on the header expands it; on the expanded row,
+		// the header is in the top that collapses it.
+		const headerRow = full.findIndex((line) => stripAnsi(line).includes("notes.txt"));
+		const clickHeader = () => {
+			const lines = component.render(width);
+			return component.handleMouse({ ...click, y: headerRow, screenY: headerRow, height: lines.length })?.handled;
+		};
+		expect(clickHeader()).toBe(true);
+		expect(stripAnsi(component.render(width).join("\n"))).toContain("line 2");
+		expect(clickHeader()).toBe(true);
+		expect(visible()).toEqual(["", header]);
+	});
+
+	test("a click removes what was clicked: the top collapses, below it expands or returns an expanded row", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-click-levels",
+			{},
+			{},
+			{
+				...createBaseToolDefinition(),
+				renderCall: () => new Text("the call", 0, 0),
+				renderResult: (_result, { expanded }) =>
+					new Text(expanded ? "out 1\nout 2\nout 3\nmore output" : "out 1\nout 2\nout 3", 0, 0),
+			},
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		const width = 120;
+		const visible = () => component.render(width).map((line) => stripAnsi(line).trim());
+		const clickAt = (y: number) => {
+			const lines = component.render(width);
+			const event: TuiMouseEvent = {
+				type: "click",
+				button: "left",
+				x: 2,
+				y,
+				screenX: 2,
+				screenY: y,
+				width,
+				height: lines.length,
+				shift: false,
+				alt: false,
+				ctrl: false,
+				clickCount: 1,
+			};
+			return component.handleMouse(event)?.handled;
+		};
+		const rowOf = (text: string) => component.render(width).findIndex((line) => stripAnsi(line).includes(text));
+		const open = visible();
+		const collapsed = ["", "the call"];
+		// The row: gap, padding, "the call", "out 1", "out 2", "out 3", padding. The top runs through "out 2".
+		expect(open.slice(0, 7)).toEqual(["", "", "the call", "out 1", "out 2", "out 3", ""]);
+
+		// The empty gap before the row does nothing.
+		expect(clickAt(0)).toBeUndefined();
+		expect(visible()).toEqual(open);
+
+		// Open: below the top expands; expanded, below the top returns to open.
+		expect(clickAt(rowOf("out 3"))).toBe(true);
+		expect(visible()).toContain("more output");
+		expect(clickAt(rowOf("more output"))).toBe(true);
+		expect(visible()).toEqual(open);
+
+		// Expanded: the top collapses straight to one line.
+		expect(clickAt(rowOf("out 3"))).toBe(true);
+		expect(clickAt(rowOf("out 1"))).toBe(true);
+		expect(visible()).toEqual(collapsed);
+		// Collapsed: the gap does nothing, the line opens the row, to open rather than expanded.
+		expect(clickAt(0)).toBeUndefined();
+		expect(clickAt(1)).toBe(true);
+		expect(visible()).toEqual(open);
+
+		// Open: every line of the top collapses the row.
+		for (const text of ["the call", "out 1", "out 2"]) {
+			expect(clickAt(rowOf(text))).toBe(true);
+			expect(visible()).toEqual(collapsed);
+			expect(clickAt(1)).toBe(true);
+		}
+		expect(clickAt(1)).toBe(true);
+		expect(visible()).toEqual(collapsed);
+		expect(clickAt(1)).toBe(true);
+
+		// Only clicks that shrink the row report it, from its first line.
+		const shrinks: number[] = [];
+		component.onClickShrink = (_component, top) => shrinks.push(top);
+		clickAt(rowOf("out 3"));
+		expect(shrinks).toEqual([]);
+		clickAt(rowOf("more output"));
+		expect(shrinks).toEqual([0]);
+		clickAt(rowOf("the call"));
+		expect(shrinks).toEqual([0, 0]);
+		clickAt(1);
+		expect(shrinks).toEqual([0, 0]);
+	});
+
+	test("counts the collapsing top as three lines from the header, blank or not", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-click-top",
+			{},
+			{},
+			{
+				...createBaseToolDefinition(),
+				renderCall: () => new Text("the call", 0, 0),
+				renderResult: (_result, { expanded }) =>
+					new Text(expanded ? "\nout 1\nout 2\nmore output" : "\nout 1\nout 2", 0, 0),
+			},
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		const width = 120;
+		const lines = component.render(width);
+		const y = lines.findIndex((line) => stripAnsi(line).includes("out 2"));
+		// The top is "the call", the blank line, and "out 1"; "out 2" is below it.
+		const handled = component.handleMouse({
+			type: "click",
+			button: "left",
+			x: 2,
+			y,
+			screenX: 2,
+			screenY: y,
+			width,
+			height: lines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			clickCount: 1,
+		})?.handled;
+		expect(handled).toBe(true);
+		expect(stripAnsi(component.render(width).join("\n"))).toContain("more output");
+	});
+
+	test("styles the ellipsis of a cut collapsed line like the text it cuts", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-ellipsis-style",
+			{},
+			{},
+			{
+				...createBaseToolDefinition(),
+				renderCall: () => new Text(theme.fg("muted", "$ a long muted command"), 0, 0),
+			},
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		component.render(16);
+		component.collapse(false);
+		const [line] = component.render(16);
+		expect(line).toContain(`${theme.getFgAnsi("muted")}…`);
+		expect(stripAnsi(line!).trim()).toBe("$ a long mute…");
+	});
+
+	test("ends a collapsed header with an ellipsis only when its first line is too long", () => {
+		const collapsedHeader = (call: string, width = 120) => {
+			const component = new ToolExecutionComponent(
+				"custom_tool",
+				"tool-header-ellipsis",
+				{},
+				{},
+				{ ...createBaseToolDefinition(), renderCall: () => new Text(call, 0, 0) },
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+			component.render(width);
+			component.collapse(false);
+			return component.render(width).map((line) => stripAnsi(line).trim());
+		};
+		expect(collapsedHeader("$ first line\nsecond line")).toEqual(["$ first line"]);
+		expect(collapsedHeader("$ only line")).toEqual(["$ only line"]);
+		expect(collapsedHeader("$ a line too long for the row\nsecond line", 20)).toEqual(["$ a line too long…"]);
+	});
+
+	test("cuts a collapsed header at the full width with the row background under the ellipsis", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-ellipsis-background",
+			{},
+			{},
+			{
+				...createBaseToolDefinition(),
+				renderCall: () => new Text(theme.fg("accent", "$ a long styled command"), 0, 0),
+			},
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		component.render(16);
+		component.collapse(false);
+		const [line] = component.render(16);
+		const background = theme.getBgAnsi("toolSuccessBg");
+		// Every full reset is followed by the row background again, so the ellipsis and padding keep it.
+		expect(
+			line!
+				.split("\x1b[0m")
+				.slice(1)
+				.every((part) => part.startsWith(background)),
+		).toBe(true);
+		// Cut at the width, mid-word, not where the call wraps at a space ("$ a long").
+		expect(stripAnsi(line!).trim()).toBe("$ a long styl…");
+	});
+
+	test("rewraps a collapsed header when the width changes", () => {
+		const component = new ToolExecutionComponent(
+			"custom_tool",
+			"tool-header-resize",
+			{},
+			{},
+			{ ...createBaseToolDefinition(), renderCall: () => new Text("$ a command of some length", 0, 0) },
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult({ content: [{ type: "text", text: "done" }], details: {}, isError: false }, false);
+		component.render(120);
+		component.collapse(false);
+		const at = (width: number) => component.render(width).map((line) => stripAnsi(line));
+
+		expect(at(120).map((line) => line.trim())).toEqual(["$ a command of some length"]);
+		const narrow = at(16);
+		expect(narrow).toHaveLength(1);
+		expect(visibleWidth(narrow[0]!)).toBe(16);
+		// "$ a command of" fills the 14 columns inside the padding, so the ellipsis takes its last column.
+		expect(narrow[0]!.trim()).toBe("$ a command o…");
+		expect(at(120).map((line) => line.trim())).toEqual(["$ a command of some length"]);
 	});
 
 	test("expands a collapsed tool result when clicked", () => {

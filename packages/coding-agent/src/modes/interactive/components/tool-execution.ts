@@ -2,13 +2,17 @@ import {
 	Box,
 	type Component,
 	Container,
+	getActiveStyleAnsi,
 	getCapabilities,
 	Image,
-	MouseRegion,
 	Spacer,
+	sliceByColumn,
+	stripTerminalSequences,
 	Text,
 	type TUI,
 	type TuiMouseEvent,
+	truncateToWidth,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { ToolDefinition, ToolRenderContext, ToolRenderers } from "../../../core/extensions/types.ts";
 
@@ -17,10 +21,24 @@ export type { ToolRenderers };
 
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
-import { theme } from "../theme/theme.ts";
+import { type ThemeBg, theme } from "../theme/theme.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 
 const FALLBACK_PREVIEW_LINES = 10;
+/**
+ * Width to render a call at to read its first line unwrapped. Wider than any terminal: a line that still wraps here is
+ * cut to the row's width anyway.
+ */
+const UNWRAPPED_WIDTH = 10_000;
+/**
+ * Lines at the top of an open row, from its first line with text (the header), where a click collapses it; the row's
+ * padding above the header belongs to the top too. The header alone is a small target.
+ */
+const COLLAPSE_CLICK_LINES = 3;
+
+function hasVisibleText(line: string): boolean {
+	return stripTerminalSequences(line).trim() !== "";
+}
 
 export interface ToolExecutionOptions {
 	showImages?: boolean;
@@ -31,7 +49,6 @@ export interface ToolExecutionOptions {
 export class ToolExecutionComponent extends Container {
 	private contentBox: Box;
 	private contentText: Text;
-	private contentTextRegion: MouseRegion;
 	private selfRenderContainer: Container;
 	private selfRenderHeight = 0;
 	private callRendererComponent?: Component;
@@ -63,6 +80,34 @@ export class ToolExecutionComponent extends Container {
 		durationMs?: number;
 	};
 	private hideComponent = false;
+	/**
+	 * The row scrolled out of the fullscreen transcript's viewport and shows its collapsed display until clicked.
+	 * Expanded rows (Ctrl+O or a click) ignore it and show their full output.
+	 */
+	private collapsed = false;
+	/**
+	 * Called when a click shrank the row, with the line within it where the shrunk part starts, so the host can keep
+	 * that part in view: a row reaching above the viewport would otherwise shrink out of it.
+	 */
+	onClickShrink?: (component: Component, top: number) => void;
+	/** A collapsed row starts with a blank line, separating it from the content before it. */
+	private collapsedSeparated = false;
+	/** Lines of the last render as displayed, collapsed or not. */
+	private lastDisplayedLines: readonly string[] = [];
+	/** Lines and width of the last full (uncollapsed) render, to tell how many lines collapsing removes. */
+	private lastRowLines: readonly string[] = [];
+	private lastRenderWidth = 0;
+	/** The component showing the row's result, if any: the body whose clicks toggle the expansion. */
+	private resultDisplay?: Component;
+	/** Background of the row's default shell for its current state, also used for collapsed lines. */
+	private rowBg: ThemeBg = "toolPendingBg";
+	/**
+	 * The call's first line, unwrapped, for the collapsed header, measured once per display update: rendering the call
+	 * at another width every frame would discard its render cache each time.
+	 */
+	private unwrappedCallHeader?: { displayUpdate: number; line: string | undefined };
+	/** Counts display updates, which rebuild the call component, so measurements of it know when they are stale. */
+	private displayUpdate = 0;
 
 	constructor(
 		toolName: string,
@@ -91,13 +136,12 @@ export class ToolExecutionComponent extends Container {
 		// contentText is reserved for generic fallback rendering when no tool definition exists.
 		this.contentBox = new Box(1, 1, (text: string) => theme.bg("toolPendingBg", text));
 		this.contentText = new Text("", 1, 1, (text: string) => theme.bg("toolPendingBg", text));
-		this.contentTextRegion = this.createResultRegion(this.contentText);
 		this.selfRenderContainer = new Container();
 
 		if (this.hasRendererDefinition()) {
 			this.addChild(this.getRenderShell() === "self" ? this.selfRenderContainer : this.contentBox);
 		} else {
-			this.addChild(this.contentTextRegion);
+			this.addChild(this.contentText);
 		}
 
 		this.updateDisplay();
@@ -163,12 +207,50 @@ export class ToolExecutionComponent extends Container {
 		return new Text(text, 0, 0);
 	}
 
-	private createResultRegion(component: Component): MouseRegion {
-		return new MouseRegion(component, (event) => {
-			if (!this.result || event.type !== "click" || event.button !== "left") return undefined;
-			this.setExpanded(!this.expanded);
-			return { handled: true };
-		});
+	/** Show `component` as the row's result, the output under its call. */
+	private addResultDisplay(container: Box | Container, component: Component): void {
+		this.resultDisplay = component;
+		container.addChild(component);
+	}
+
+	/** The row shows output under its call. */
+	private hasVisibleResult(): boolean {
+		if (this.imageComponents.length > 0) return true;
+		const width =
+			this.getRenderShell() === "self" ? this.lastRenderWidth : this.collapsedContentWidth(this.lastRenderWidth);
+		return this.resultDisplay?.render(width).some(hasVisibleText) ?? false;
+	}
+
+	/**
+	 * Apply a click at row line `y`, which removes what was clicked: a collapsed row opens; a click on the row's top
+	 * (through `COLLAPSE_CLICK_LINES` lines from the header) collapses it, also from expanded; below the top, a click expands
+	 * an open row and returns an expanded one to open. A row without output under its call has nothing below its top
+	 * to click, so its top expands it. Returns whether the click changed the row.
+	 */
+	private handleRowClick(y: number): boolean {
+		if (this.isCollapsed) {
+			this.collapsed = false;
+		} else if (y <= this.collapseClickEnd() && this.hasVisibleResult()) {
+			this.collapsed = true;
+			// A row collapsed in view follows other content, like a row with its full display does.
+			this.collapsedSeparated = true;
+			if (this.expanded) this.setExpanded(false);
+			this.onClickShrink?.(this, 0);
+		} else if (this.expanded) {
+			this.setExpanded(false);
+			this.onClickShrink?.(this, 0);
+		} else if (this.result) {
+			this.setExpanded(true);
+		} else {
+			return false;
+		}
+		this.ui.requestRender();
+		return true;
+	}
+
+	/** Last row line a click collapses the row from: `COLLAPSE_CLICK_LINES` lines from its first line with text. */
+	private collapseClickEnd(): number {
+		return this.lastRowLines.findIndex(hasVisibleText) + COLLAPSE_CLICK_LINES - 1;
 	}
 
 	/**
@@ -233,7 +315,101 @@ export class ToolExecutionComponent extends Container {
 		this.updateDisplay();
 	}
 
+	/** The row shows its collapsed display, i.e. it is collapsed and not expanded. */
+	get isCollapsed(): boolean {
+		return this.collapsed && !this.expanded;
+	}
+
+	/**
+	 * Show the collapsed display from now on, unless the row is expanded, after a blank line when `separated`. Returns
+	 * how many lines the row lost, measured on its last render, so a caller can keep the content after it in place.
+	 */
+	collapse(separated: boolean): number {
+		if (this.collapsed && this.collapsedSeparated === separated) return 0;
+		this.collapsed = true;
+		this.collapsedSeparated = separated;
+		return this.lastDisplayedLines.length - this.displayedLines(this.lastRowLines, this.lastRenderWidth).length;
+	}
+
 	override render(width: number): readonly string[] {
+		const lines = this.renderRow(width);
+		this.lastRowLines = lines;
+		this.lastRenderWidth = width;
+		const displayed = this.displayedLines(lines, width);
+		this.lastDisplayedLines = displayed;
+		return displayed;
+	}
+
+	/**
+	 * The row as shown: in full, or collapsed, after a blank line when `collapsedSeparated`. Collapsed, the row shows
+	 * its first line with visible text, which is the call's header. Rows without visible text stay as they are.
+	 */
+	private displayedLines(rowLines: readonly string[], width: number): readonly string[] {
+		if (!this.isCollapsed) return rowLines;
+		const lines = this.collapsedHeaderLines(rowLines, width);
+		if (lines === undefined) return rowLines;
+		return this.collapsedSeparated ? ["", ...lines] : lines;
+	}
+
+	/**
+	 * The built-in collapsed display: the row's first line with visible text, the call's header. In the default shell,
+	 * a call that renders more lines (a long or multi-line command) gets an ellipsis, so a cut header does not read as
+	 * the whole call.
+	 */
+	private collapsedHeaderLines(rowLines: readonly string[], width: number): string[] | undefined {
+		const header = rowLines.find(hasVisibleText);
+		if (header === undefined) return undefined;
+		const callHeader = this.getUnwrappedCallHeader();
+		return [callHeader === undefined ? header : this.frameCollapsedLine(callHeader, width)];
+	}
+
+	/**
+	 * In the default shell, the call's first line as written, without the wrapping that would hide that it continues:
+	 * framed, it gets an ellipsis exactly when it is too long for the row.
+	 */
+	private getUnwrappedCallHeader(): string | undefined {
+		if (!this.hasRendererDefinition() || this.getRenderShell() !== "default" || !this.callRendererComponent) {
+			return undefined;
+		}
+		if (this.unwrappedCallHeader?.displayUpdate !== this.displayUpdate) {
+			const line = this.callRendererComponent.render(UNWRAPPED_WIDTH).find(hasVisibleText);
+			// Text pads its lines to the width; drop the padding.
+			const text =
+				line === undefined
+					? undefined
+					: truncateToWidth(line, visibleWidth(stripTerminalSequences(line).trimEnd()), "");
+			this.unwrappedCallHeader = { displayUpdate: this.displayUpdate, line: text };
+		}
+		return this.unwrappedCallHeader.line;
+	}
+
+	/** Width inside the default shell's horizontal padding. */
+	private collapsedContentWidth(width: number): number {
+		return Math.max(1, width - this.outputPad * 2);
+	}
+
+	/**
+	 * `line` cut to fit, in the default shell's padding and background. A cut line ends in an ellipsis styled like the
+	 * text it replaces.
+	 */
+	private frameCollapsedLine(line: string, width: number): string {
+		const padding = " ".repeat(this.outputPad);
+		const contentWidth = this.collapsedContentWidth(width);
+		let content = line;
+		if (visibleWidth(line) > contentWidth) {
+			// truncateToWidth resets all styling before its ellipsis; append one in the style active at the cut instead.
+			const keptWidth = contentWidth - 1;
+			const style = getActiveStyleAnsi(sliceByColumn(line, 0, keptWidth, true));
+			// The reset ends the style before the padding, where underline or inverse would otherwise show.
+			content = `${truncateToWidth(line, keptWidth, "")}${style}…\x1b[0m`;
+		}
+		// Cutting ends the kept text with full resets, which would also end the background; restore it after each.
+		const background = theme.getBgAnsi(this.rowBg);
+		const framed = truncateToWidth(content, contentWidth, "", true).replace(/\x1b\[0m/g, `\x1b[0m${background}`);
+		return theme.bg(this.rowBg, padding + framed + padding);
+	}
+
+	private renderRow(width: number): readonly string[] {
 		if (this.argsPending) this.updateDisplay();
 		if (this.hideComponent) {
 			return [];
@@ -269,6 +445,29 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		// Components in an open row that handle their own clicks keep them. A collapsed row shows none of its
+		// components, so the click is the row's.
+		if (!this.isCollapsed) {
+			const contentResult = this.dispatchMouseToContent(event);
+			if (contentResult) return contentResult;
+		}
+		if (event.type !== "click" || event.button !== "left") return undefined;
+		// Empty lines, the gap before the row and before images, show none of the row's background: they read as space
+		// between rows, not as part of this one.
+		if (this.lastDisplayedLines[event.y] === "" || !this.handleRowClick(event.y)) return undefined;
+		return {
+			handled: true,
+			target: {
+				component: this,
+				originX: event.screenX - event.x,
+				originY: event.screenY - event.y,
+				width: event.width,
+				height: event.height,
+			},
+		};
+	}
+
+	private dispatchMouseToContent(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
 		if (!this.hasRendererDefinition() || this.getRenderShell() !== "self") return super.handleMouse(event);
 		if (event.y <= 0 || event.y > this.selfRenderHeight) return undefined;
 		return this.selfRenderContainer.handleMouse({
@@ -280,11 +479,9 @@ export class ToolExecutionComponent extends Container {
 
 	private updateDisplay(): void {
 		this.argsPending = false;
-		const bgFn = this.isPartial
-			? (text: string) => theme.bg("toolPendingBg", text)
-			: this.result?.isError
-				? (text: string) => theme.bg("toolErrorBg", text)
-				: (text: string) => theme.bg("toolSuccessBg", text);
+		this.displayUpdate += 1;
+		const rowBg: ThemeBg = this.isPartial ? "toolPendingBg" : this.result?.isError ? "toolErrorBg" : "toolSuccessBg";
+		const bgFn = (text: string) => theme.bg(rowBg, text);
 
 		let hasContent = false;
 		this.hideComponent = false;
@@ -295,20 +492,21 @@ export class ToolExecutionComponent extends Container {
 				renderContainer.setPaddingX(this.outputPad);
 			}
 			renderContainer.clear();
+			this.resultDisplay = undefined;
 
 			const callRenderer = this.getCallRenderer();
 			if (!callRenderer) {
-				renderContainer.addChild(this.createResultRegion(this.createCallFallback()));
+				renderContainer.addChild(this.createCallFallback());
 				hasContent = true;
 			} else {
 				try {
 					const component = callRenderer(this.args, theme, this.getRenderContext(this.callRendererComponent));
 					this.callRendererComponent = component;
-					renderContainer.addChild(this.createResultRegion(component));
+					renderContainer.addChild(component);
 					hasContent = true;
 				} catch {
 					this.callRendererComponent = undefined;
-					renderContainer.addChild(this.createResultRegion(this.createCallFallback()));
+					renderContainer.addChild(this.createCallFallback());
 					hasContent = true;
 				}
 			}
@@ -318,7 +516,7 @@ export class ToolExecutionComponent extends Container {
 				if (!resultRenderer) {
 					const component = this.createResultFallback();
 					if (component) {
-						renderContainer.addChild(this.createResultRegion(component));
+						this.addResultDisplay(renderContainer, component);
 						hasContent = true;
 					}
 				} else {
@@ -330,13 +528,13 @@ export class ToolExecutionComponent extends Container {
 							this.getRenderContext(this.resultRendererComponent),
 						);
 						this.resultRendererComponent = component;
-						renderContainer.addChild(this.createResultRegion(component));
+						this.addResultDisplay(renderContainer, component);
 						hasContent = true;
 					} catch {
 						this.resultRendererComponent = undefined;
 						const component = this.createResultFallback();
 						if (component) {
-							renderContainer.addChild(this.createResultRegion(component));
+							this.addResultDisplay(renderContainer, component);
 							hasContent = true;
 						}
 					}
@@ -348,6 +546,7 @@ export class ToolExecutionComponent extends Container {
 			this.contentText.setText(this.formatToolExecution());
 			hasContent = true;
 		}
+		this.rowBg = rowBg;
 
 		const previousImages = this.imageComponents;
 		const previousSources = this.imageSources;

@@ -306,6 +306,9 @@ function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEn
 // ENOTTY: the tty was revoked (macOS) and stdin is no longer a terminal.
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]);
 
+/** How far above the fullscreen viewport content must end before it collapses, in viewport heights. */
+const SCROLLED_OUT_COLLAPSE_MARGIN = 0.5;
+
 function isDeadTerminalError(error: unknown): boolean {
 	if (!error || typeof error !== "object" || !("code" in error)) {
 		return false;
@@ -526,6 +529,8 @@ export class InteractiveMode {
 	private chatContainer: Container;
 	private documentContainer: Container;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
+	/** A pass of `collapseContentAboveViewport()` is queued for after the current frame. */
+	private scrolledOutCollapseQueued = false;
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
@@ -1069,6 +1074,7 @@ export class InteractiveMode {
 			scrollbar: this.settingsManager.getFullscreenScrollbar(),
 			scrollbarTrackStyle: (text) => theme.fg("scrollbarTrack", text),
 			scrollbarThumbStyle: (text) => theme.fg("scrollbarThumb", text),
+			onTranscriptViewportChange: () => this.queueScrolledOutCollapse(),
 		});
 		this.transcriptScrollView = viewport.transcript;
 		this.fullscreenLayoutRoot = viewport.root;
@@ -2218,6 +2224,81 @@ export class InteractiveMode {
 		this.showLoadedResources({ force: false, showDiagnosticsWhenQuiet: true });
 		this.showStartupNoticesIfNeeded();
 	}
+
+	/**
+	 * Collapse content above the transcript viewport after the frame being laid out. The viewport callback runs
+	 * mid-layout, where changing content would desynchronize the frame from the positions it computed.
+	 */
+	private queueScrolledOutCollapse(): void {
+		if (this.scrolledOutCollapseQueued) return;
+		this.scrolledOutCollapseQueued = true;
+		queueMicrotask(() => {
+			this.scrolledOutCollapseQueued = false;
+			this.collapseContentAboveViewport();
+		});
+	}
+
+	/**
+	 * Collapse the tool rows that end at least `SCROLLED_OUT_COLLAPSE_MARGIN` viewport heights above the fullscreen
+	 * transcript's viewport to their header line. Positions come from the last frame's render, which the queued pass
+	 * runs right after.
+	 */
+	private collapseContentAboveViewport(): void {
+		const transcript = this.transcriptScrollView;
+		if (!transcript) return;
+		const scrollTop = transcript.scrollTop;
+		// Content collapses only once it ends this far above the viewport, so scrolling a little past what one was
+		// reading leaves it intact to scroll back to.
+		const collapseLine = scrollTop - Math.ceil(transcript.viewportHeight * SCROLLED_OUT_COLLAPSE_MARGIN);
+		if (collapseLine <= 0) return;
+		const chatTop = this.renderedChatTop();
+		if (chatTop === undefined) return;
+
+		let removedLines = 0;
+		let previous: Component | undefined;
+		for (const { component, top, height } of this.chatContainer.renderedChildRanges()) {
+			const componentTop = chatTop + top;
+			if (componentTop >= collapseLine) break;
+			if (component instanceof ToolExecutionComponent) {
+				// Collapsed rows in a run stack line by line; a blank line keeps the run apart from what precedes it.
+				const separated = !(previous instanceof ToolExecutionComponent && previous.isCollapsed);
+				if (componentTop + height <= collapseLine) removedLines += component.collapse(separated);
+			}
+			// Content that renders nothing, such as an assistant message with only tool calls, separates nothing.
+			if (height > 0) previous = component;
+		}
+		if (removedLines === 0) return;
+		// The removed lines (negative when a row regained its separating line) were all above the viewport, so
+		// everything after them moved up by that much. Following the end re-pins the viewport by itself; a viewport
+		// scrolled back into history must move up with its content, or the text being read would jump.
+		if (!transcript.isFollowingEnd) transcript.scrollTo(scrollTop - removedLines);
+		this.ui.requestRender();
+	}
+
+	/** First line of the chat in the transcript's last render. */
+	private renderedChatTop(): number | undefined {
+		for (const range of this.documentContainer.renderedChildRanges()) {
+			if (range.component === this.chatContainer) return range.top;
+		}
+		return undefined;
+	}
+
+	/**
+	 * After a click shrank `component` from line `top` within it, scroll that line into view if it is above the
+	 * viewport: content reaching above the viewport would otherwise shrink out of it. The shrunk part starts where it
+	 * did, since nothing before it changed, so the last frame's positions locate it.
+	 */
+	private readonly keepClickShrunkInView = (component: Component, top: number): void => {
+		const transcript = this.transcriptScrollView;
+		const chatTop = this.renderedChatTop();
+		if (!transcript || chatTop === undefined) return;
+		for (const range of this.chatContainer.renderedChildRanges()) {
+			if (range.component !== component) continue;
+			const shrunkTop = chatTop + range.top + top;
+			if (shrunkTop < transcript.scrollTop) transcript.scrollTo(shrunkTop);
+			return;
+		}
+	};
 
 	private applyFullscreenScrollbarSetting(): void {
 		this.transcriptScrollView?.setScrollbar(this.settingsManager.getFullscreenScrollbar());
@@ -3728,6 +3809,7 @@ export class InteractiveMode {
 									this.sessionManager.getCwd(),
 								);
 								component.setExpanded(this.toolOutputExpanded);
+								component.onClickShrink = this.keepClickShrunkInView;
 								this.chatContainer.addChild(component);
 								this.pendingTools.set(content.id, component);
 							} else {
@@ -3807,6 +3889,7 @@ export class InteractiveMode {
 						this.sessionManager.getCwd(),
 					);
 					component.setExpanded(this.toolOutputExpanded);
+					component.onClickShrink = this.keepClickShrunkInView;
 					this.chatContainer.addChild(component);
 					this.pendingTools.set(event.toolCallId, component);
 				}
@@ -4266,6 +4349,7 @@ export class InteractiveMode {
 							this.sessionManager.getCwd(),
 						);
 						component.setExpanded(this.toolOutputExpanded);
+						component.onClickShrink = this.keepClickShrunkInView;
 						this.chatContainer.addChild(component);
 
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
