@@ -845,6 +845,15 @@ class AnsiCodeTracker {
 	}
 
 	getActiveCodes(): string {
+		let result = this.getActiveStyleCodes();
+		if (this.activeHyperlink) {
+			result += formatOsc8Hyperlink(this.activeHyperlink);
+		}
+		return result;
+	}
+
+	/** The active colors and attributes as one SGR sequence, without the hyperlink. */
+	getActiveStyleCodes(): string {
 		const codes: string[] = [];
 		if (this.bold) codes.push("1");
 		if (this.dim) codes.push("2");
@@ -856,12 +865,7 @@ class AnsiCodeTracker {
 		if (this.strikethrough) codes.push("9");
 		if (this.fgColor) codes.push(this.fgColor);
 		if (this.bgColor) codes.push(this.bgColor);
-
-		let result = codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
-		if (this.activeHyperlink) {
-			result += formatOsc8Hyperlink(this.activeHyperlink);
-		}
-		return result;
+		return codes.length > 0 ? `\x1b[${codes.join(";")}m` : "";
 	}
 
 	getActiveBackgroundCode(): string {
@@ -917,6 +921,13 @@ function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
 		}
 		i = text.indexOf("\x1b", i);
 	}
+}
+
+/** Return the colors and attributes active at the end of an ANSI-styled string, without an open hyperlink. */
+export function getActiveStyleAnsi(text: string): string {
+	const tracker = new AnsiCodeTracker();
+	updateTrackerFromText(text, tracker);
+	return tracker.getActiveStyleCodes();
 }
 
 /** Return only the background color active at the end of an ANSI-styled string. */
@@ -1263,16 +1274,11 @@ export function applyBackgroundToLine(line: string, width: number, bgFn: (text: 
  *
  * @param text - Text to truncate (may contain ANSI codes)
  * @param maxWidth - Maximum visible width
- * @param ellipsis - Ellipsis string to append when truncating (default: "...")
+ * @param ellipsis - Ellipsis string to append when truncating (default: "…", one column instead of three)
  * @param pad - If true, pad result with spaces to exactly maxWidth (default: false)
  * @returns Truncated text, optionally padded to exactly maxWidth
  */
-export function truncateToWidth(
-	text: string,
-	maxWidth: number,
-	ellipsis: string = "...",
-	pad: boolean = false,
-): string {
+export function truncateToWidth(text: string, maxWidth: number, ellipsis: string = "…", pad: boolean = false): string {
 	if (maxWidth <= 0) {
 		return "";
 	}
