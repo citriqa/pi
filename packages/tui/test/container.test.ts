@@ -88,4 +88,24 @@ describe("container output reuse", () => {
 		container.handleMouse(wheelAt(1, 20, 3));
 		assert.deepStrictEqual(hits, ["second", "first"]);
 	});
+
+	it("reports child line ranges of the last render", () => {
+		const container = new Container();
+		const first = new Text("a\nb", 0, 0);
+		const second = new Spacer(1);
+		const third = new Text("c", 0, 0);
+		assert.deepStrictEqual([...container.renderedChildRanges()], []);
+		container.addChild(first);
+		container.addChild(second);
+		container.addChild(third);
+		container.render(20);
+		assert.deepStrictEqual(
+			[...container.renderedChildRanges()],
+			[
+				{ component: first, top: 0, height: 2 },
+				{ component: second, top: 2, height: 1 },
+				{ component: third, top: 3, height: 1 },
+			],
+		);
+	});
 });

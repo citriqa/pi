@@ -12,6 +12,12 @@ export interface ScrollViewOptions {
 	scrollbarTrackStyle?: (text: string) => string;
 	scrollbarThumbStyle?: (text: string) => string;
 	scrollbarHideDelayMs?: number;
+	/**
+	 * Called when a frame's layout changed the scroll position, content height, or viewport height, i.e. when
+	 * content may have moved into or out of view. Runs during layout, before the frame is painted: defer
+	 * component changes it causes (e.g. with `queueMicrotask`) so they apply to a fresh frame.
+	 */
+	onViewportChange?: (scrollView: ScrollView) => void;
 }
 
 export interface ScrollViewScrollToOptions {
@@ -37,6 +43,9 @@ export class ScrollView extends Container {
 	private transientScrollbarVisible = false;
 	private scrollbarActive = false;
 	private scrollbarHideTimer: NodeJS.Timeout | undefined;
+	private readonly onViewportChange: ((scrollView: ScrollView) => void) | undefined;
+	/** Geometry last reported to `onViewportChange`, so unchanged frames do not report again. */
+	private reportedViewport: { scrollTop: number; contentHeight: number; viewportHeight: number } | undefined;
 
 	constructor(component: Component, options: ScrollViewOptions = {}) {
 		super();
@@ -53,6 +62,7 @@ export class ScrollView extends Container {
 		this.scrollbarTrackStyle = options.scrollbarTrackStyle ?? ((text) => `\x1b[90m${text}\x1b[39m`);
 		this.scrollbarThumbStyle = options.scrollbarThumbStyle ?? ((text) => `\x1b[37m${text}\x1b[39m`);
 		this.scrollbarHideDelayMs = Math.max(0, Math.floor(options.scrollbarHideDelayMs ?? 1000));
+		this.onViewportChange = options.onViewportChange;
 	}
 
 	get scrollTop(): number {
@@ -198,6 +208,25 @@ export class ScrollView extends Container {
 			this.followingEnd = true;
 		}
 		if (this.contentHeight <= this.currentViewportHeight) this.hideTransientScrollbar();
+		this.reportViewportChange();
+	}
+
+	private reportViewportChange(): void {
+		if (!this.onViewportChange) return;
+		const reported = this.reportedViewport;
+		if (
+			reported?.scrollTop === this.currentScrollTop &&
+			reported.contentHeight === this.contentHeight &&
+			reported.viewportHeight === this.currentViewportHeight
+		) {
+			return;
+		}
+		this.reportedViewport = {
+			scrollTop: this.currentScrollTop,
+			contentHeight: this.contentHeight,
+			viewportHeight: this.currentViewportHeight,
+		};
+		this.onViewportChange(this);
 	}
 
 	override addChild(_component: Component): void {

@@ -386,4 +386,30 @@ describe("viewport layout", () => {
 		assert.strictEqual(first.root.children[0]?.lines?.length, 1);
 		assert.strictEqual(second.root.children[0]?.lines?.length, 3);
 	});
+
+	it("reports transcript viewport changes once per changed layout", () => {
+		let lines = ["one", "two", "three"];
+		const reports: Array<{ scrollTop: number; viewportHeight: number }> = [];
+		const transcript = new ScrollView(
+			{ render: () => lines, invalidate: () => {} },
+			{
+				follow: "end",
+				onViewportChange: (view) =>
+					reports.push({ scrollTop: view.scrollTop, viewportHeight: view.viewportHeight }),
+			},
+		);
+		renderLayoutFrame(transcript, 10, 2, () => {});
+		renderLayoutFrame(transcript, 10, 2, () => {});
+		assert.deepStrictEqual(reports, [{ scrollTop: 1, viewportHeight: 2 }]);
+
+		lines = ["one", "two", "three", "four"];
+		renderLayoutFrame(transcript, 10, 2, () => {});
+		transcript.scrollTo(0);
+		renderLayoutFrame(transcript, 10, 2, () => {});
+		assert.deepStrictEqual(reports, [
+			{ scrollTop: 1, viewportHeight: 2 },
+			{ scrollTop: 2, viewportHeight: 2 },
+			{ scrollTop: 0, viewportHeight: 2 },
+		]);
+	});
 });

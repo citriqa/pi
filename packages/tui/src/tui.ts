@@ -471,6 +471,21 @@ export class Container implements Component {
 		this.childLines = renderChildLines(this.children, width, this.childLines);
 		return this.childLines.lines;
 	}
+
+	/**
+	 * Where each child landed in the output of the last `render()`, in order: `top` is the child's first line
+	 * in that output, `height` its line count. Yields nothing before the first render.
+	 */
+	*renderedChildRanges(): Generator<{ component: Component; top: number; height: number }> {
+		const layout = this.childLines;
+		if (!layout) return;
+		let top = 0;
+		for (let index = 0; index < layout.children.length; index++) {
+			const height = layout.parts[index]!.length;
+			yield { component: layout.children[index]!, top, height };
+			top += height;
+		}
+	}
 }
 
 /**
