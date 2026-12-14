@@ -13,6 +13,7 @@ import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { getReadmePath } from "../src/config.ts";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
 import { type BashOperations, createBashToolDefinition } from "../src/core/tools/bash.ts";
+import { createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { createReadTool, createReadToolDefinition } from "../src/core/tools/read.ts";
 import { withBuiltInRenderers } from "../src/core/tools/renderers/index.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
@@ -679,7 +680,7 @@ describe("ToolExecutionComponent parity", () => {
 		};
 		expect(component.handleMouse(click)?.handled).toBe(true);
 		expect(component.render(width)).toEqual(full);
-		// An unexpanded read shows no output under its header, so a click on the header expands it; on the expanded row,
+		// An unexpanded read shows only its header line, so a click on the header expands it; on the expanded row,
 		// the header is in the top that collapses it.
 		const headerRow = full.findIndex((line) => stripAnsi(line).includes("notes.txt"));
 		const clickHeader = () => {
@@ -690,6 +691,47 @@ describe("ToolExecutionComponent parity", () => {
 		expect(stripAnsi(component.render(width).join("\n"))).toContain("line 2");
 		expect(clickHeader()).toBe(true);
 		expect(visible()).toEqual(["", header]);
+	});
+
+	test("a click on the top of an open edit row collapses it, though its diff renders in the call", () => {
+		const component = new ToolExecutionComponent(
+			"edit",
+			"tool-click-edit",
+			{ path: "notes.txt", edits: [{ oldText: "old", newText: "new" }] },
+			{},
+			createEditToolDefinition(process.cwd()),
+			createFakeTui(),
+			process.cwd(),
+		);
+		component.updateResult(
+			{
+				content: [{ type: "text", text: "Edited notes.txt" }],
+				details: { diff: "-1 old\n+1 new", firstChangedLine: 1 },
+				isError: false,
+			},
+			false,
+		);
+		const width = 120;
+		const lines = component.render(width);
+		expect(stripAnsi(lines.join("\n"))).toContain("new");
+		const y = lines.findIndex((line) => stripAnsi(line).includes("notes.txt"));
+		const handled = component.handleMouse({
+			type: "click",
+			button: "left",
+			x: 2,
+			y,
+			screenX: 2,
+			screenY: y,
+			width,
+			height: lines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+			clickCount: 1,
+		})?.handled;
+		expect(handled).toBe(true);
+		const collapsed = component.render(width).map((line) => stripAnsi(line).trim());
+		expect(collapsed).toEqual(["", "edit notes.txt"]);
 	});
 
 	test("a click removes what was clicked: the top collapses, below it expands or returns an expanded row", () => {

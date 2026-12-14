@@ -97,8 +97,6 @@ export class ToolExecutionComponent extends Container {
 	/** Lines and width of the last full (uncollapsed) render, to tell how many lines collapsing removes. */
 	private lastRowLines: readonly string[] = [];
 	private lastRenderWidth = 0;
-	/** The component showing the row's result, if any: the body whose clicks toggle the expansion. */
-	private resultDisplay?: Component;
 	/** The tool's `renderCollapsed` output, if it has one. */
 	private collapsedRendererComponent?: Component;
 	/** Background of the row's default shell for its current state, also used for collapsed lines. */
@@ -209,30 +207,25 @@ export class ToolExecutionComponent extends Container {
 		return new Text(text, 0, 0);
 	}
 
-	/** Show `component` as the row's result, the output under its call. */
-	private addResultDisplay(container: Box | Container, component: Component): void {
-		this.resultDisplay = component;
-		container.addChild(component);
-	}
-
-	/** The row shows output under its call. */
-	private hasVisibleResult(): boolean {
-		if (this.imageComponents.length > 0) return true;
-		const width =
-			this.getRenderShell() === "self" ? this.lastRenderWidth : this.collapsedContentWidth(this.lastRenderWidth);
-		return this.resultDisplay?.render(width).some(hasVisibleText) ?? false;
+	/**
+	 * The row's last full render shows text beyond its header line, or images. Renderers place output in either the
+	 * call or the result component (edit shows its diff in the call), so this looks at the row's lines, not at either.
+	 */
+	private showsMoreThanHeader(): boolean {
+		return this.imageComponents.length > 0 || this.lastRowLines.filter(hasVisibleText).length > 1;
 	}
 
 	/**
 	 * Apply a click at row line `y`, which removes what was clicked: a collapsed row opens; a click on the row's top
-	 * (through `COLLAPSE_CLICK_LINES` lines from the header) collapses it, also from expanded; below the top, a click expands
-	 * an open row and returns an expanded one to open. A row without output under its call has nothing below its top
-	 * to click, so its top expands it. Returns whether the click changed the row.
+	 * (through `COLLAPSE_CLICK_LINES` lines from the header) collapses it, also from expanded and whether or not it
+	 * scrolled out before; below the top, a click expands an open row and returns an expanded one to open. A row showing
+	 * only its header line (an unexpanded read) would lose nothing but padding by collapsing, so its top expands it.
+	 * Returns whether the click changed the row.
 	 */
 	private handleRowClick(y: number): boolean {
 		if (this.isCollapsed) {
 			this.collapsed = false;
-		} else if (y <= this.collapseClickEnd() && this.hasVisibleResult()) {
+		} else if (y <= this.collapseClickEnd() && this.showsMoreThanHeader()) {
 			this.collapsed = true;
 			// A row collapsed in view follows other content, like a row with its full display does.
 			this.collapsedSeparated = true;
@@ -520,7 +513,6 @@ export class ToolExecutionComponent extends Container {
 				renderContainer.setPaddingX(this.outputPad);
 			}
 			renderContainer.clear();
-			this.resultDisplay = undefined;
 
 			const callRenderer = this.getCallRenderer();
 			if (!callRenderer) {
@@ -544,7 +536,7 @@ export class ToolExecutionComponent extends Container {
 				if (!resultRenderer) {
 					const component = this.createResultFallback();
 					if (component) {
-						this.addResultDisplay(renderContainer, component);
+						renderContainer.addChild(component);
 						hasContent = true;
 					}
 				} else {
@@ -556,13 +548,13 @@ export class ToolExecutionComponent extends Container {
 							this.getRenderContext(this.resultRendererComponent),
 						);
 						this.resultRendererComponent = component;
-						this.addResultDisplay(renderContainer, component);
+						renderContainer.addChild(component);
 						hasContent = true;
 					} catch {
 						this.resultRendererComponent = undefined;
 						const component = this.createResultFallback();
 						if (component) {
-							this.addResultDisplay(renderContainer, component);
+							renderContainer.addChild(component);
 							hasContent = true;
 						}
 					}
