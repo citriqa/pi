@@ -137,24 +137,10 @@ describe("AssistantMessageComponent", () => {
 		expect(rendered).toContain("answer");
 	});
 
-	test("renders nothing for hidden thinking with an empty label", () => {
+	test("shows only the first thinking line for hidden thinking with an empty label", () => {
 		initTheme("dark");
 
-		const thinkingOnly = new AssistantMessageComponent(
-			createAssistantMessage(
-				[
-					{ type: "thinking", thinking: "reasoning" },
-					{ type: "toolCall", id: "tool-1", name: "read", arguments: { path: "file.txt" } },
-				],
-				{ stopReason: "toolUse" },
-			),
-			true,
-			undefined,
-			"",
-		);
-		expect(thinkingOnly.render(80)).toEqual([]);
-
-		const withText = new AssistantMessageComponent(
+		const component = new AssistantMessageComponent(
 			createAssistantMessage([
 				{ type: "thinking", thinking: "reasoning" },
 				{ type: "text", text: "answer" },
@@ -163,10 +149,10 @@ describe("AssistantMessageComponent", () => {
 			undefined,
 			"",
 		);
-		expect(withText.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "answer"]);
+		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "reasoning", "", "answer"]);
 	});
 
-	test("keeps label row and spacing for hidden thinking with a label", () => {
+	test("shows the label and the first thinking line for hidden thinking", () => {
 		initTheme("dark");
 
 		const component = new AssistantMessageComponent(
@@ -176,7 +162,35 @@ describe("AssistantMessageComponent", () => {
 			]),
 			true,
 		);
-		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "Thinking...", "", "answer"]);
+		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual([
+			"",
+			"Thinking... reasoning",
+			"",
+			"answer",
+		]);
+	});
+
+	test("rewraps hidden thinking when the width changes", () => {
+		initTheme("dark");
+
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([{ type: "thinking", thinking: "a thought of some length" }]),
+			true,
+		);
+		const at = (width: number) => component.render(width).map((line) => stripAnsi(line).trim());
+		expect(at(80)).toEqual(["", "Thinking... a thought of some length"]);
+		expect(at(30)).toEqual(["", "Thinking... a thought of…"]);
+		expect(at(80)).toEqual(["", "Thinking... a thought of some length"]);
+	});
+
+	test("ends hidden thinking with an ellipsis when it continues past its first line", () => {
+		initTheme("dark");
+
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([{ type: "thinking", thinking: "first line\n\nsecond paragraph" }]),
+			true,
+		);
+		expect(component.render(80).map((line) => stripAnsi(line).trim())).toEqual(["", "Thinking... first line…"]);
 	});
 
 	test("collapses individual thinking runs when clicked", () => {
@@ -206,12 +220,42 @@ describe("AssistantMessageComponent", () => {
 			ctrl: false,
 			clickCount: 1,
 		};
+		const shrinks: number[] = [];
+		component.onClickShrink = (_component, top) => shrinks.push(top);
 		expect(component.handleMouse(event)?.handled).toBe(true);
+		// Hiding the run reports where it starts: its first line in the message.
+		expect(shrinks).toEqual([firstThinkingRow]);
 
 		const collapsed = stripAnsi(component.render(width).join("\n"));
-		expect(collapsed).not.toContain("first reasoning");
-		expect(collapsed).toContain("Thinking...");
+		expect(collapsed).toContain("Thinking... first reasoning");
+		expect(collapsed).not.toContain("Thinking... second reasoning");
 		expect(collapsed).toContain("second reasoning");
+	});
+
+	test("collapses thinking runs that end above a line to their label", () => {
+		initTheme("dark");
+		const component = new AssistantMessageComponent(
+			createAssistantMessage([
+				{ type: "thinking", thinking: "first reasoning\n\nmore first reasoning" },
+				{ type: "text", text: "answer" },
+				{ type: "thinking", thinking: "second reasoning" },
+			]),
+		);
+		const width = 80;
+		const lines = component.render(width).map((line) => stripAnsi(line));
+		const firstRunEnd = lines.findIndex((line) => line.includes("more first reasoning")) + 1;
+		expect(firstRunEnd).toBeGreaterThan(0);
+
+		expect(component.collapseThinkingAbove(firstRunEnd - 1)).toBe(0);
+		const removed = component.collapseThinkingAbove(firstRunEnd);
+		const collapsed = component.render(width);
+		expect(removed).toBe(lines.length - collapsed.length);
+		expect(removed).toBeGreaterThan(0);
+		const text = stripAnsi(collapsed.join("\n"));
+		expect(text).not.toContain("more first reasoning");
+		expect(text).toContain("Thinking... first reasoning…");
+		expect(text).toContain("second reasoning");
+		expect(component.collapseThinkingAbove(firstRunEnd)).toBe(0);
 	});
 
 	test("uses configured output padding for text and thinking", () => {

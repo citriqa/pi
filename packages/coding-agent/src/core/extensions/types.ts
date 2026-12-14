@@ -196,7 +196,10 @@ export interface ExtensionUIContext {
 	 */
 	setWorkingIndicator(options?: WorkingIndicatorOptions): void;
 
-	/** Set the label shown for hidden thinking blocks. Call with no argument to restore default. */
+	/**
+	 * Set the label shown before the first line of hidden thinking blocks; an empty label shows the line alone. Call
+	 * with no argument to restore default.
+	 */
 	setHiddenThinkingLabel(label?: string): void;
 
 	/** Set a widget to display above or below the editor. Accepts string array or component factory. */

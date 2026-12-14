@@ -6,7 +6,10 @@ import {
 	type MarkdownTheme,
 	MouseRegion,
 	Spacer,
+	stripTerminalSequences,
 	Text,
+	truncateToWidth,
+	visibleWidth,
 } from "@earendil-works/pi-tui";
 import type { MarkdownTransformer } from "../../../core/extensions/types.ts";
 import { getMarkdownTheme, theme } from "../theme/theme.ts";
@@ -21,8 +24,41 @@ const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
  * a streamed answer keeps the blocks it already rendered, also once the stream ends.
  */
 interface MarkdownSlot {
-	kind: "text" | "thinking";
+	kind: "text" | "thinking" | "thinkingPreview";
 	markdown: Markdown;
+}
+
+/**
+ * The one line a hidden thinking run shows: the hidden-thinking label, then the first line of the rendered thinking
+ * text, ending in an ellipsis when the thinking goes on.
+ */
+class ThinkingPreview implements Component {
+	private readonly markdown: Markdown;
+	private readonly label: string;
+	private readonly paddingX: number;
+
+	constructor(markdown: Markdown, label: string, paddingX: number) {
+		this.markdown = markdown;
+		this.label = label.trim();
+		this.paddingX = paddingX;
+	}
+
+	render(width: number): readonly string[] {
+		const label = this.label ? `${theme.italic(theme.fg("thinkingText", this.label))} ` : "";
+		const contentWidth = Math.max(1, width - this.paddingX * 2);
+		const lines = this.markdown
+			.render(Math.max(1, contentWidth - visibleWidth(label)))
+			.filter((line) => stripTerminalSequences(line).trim() !== "");
+		const firstLine = lines[0] ?? "";
+		// Markdown pads its lines to the full width; cut the padding so the ellipsis follows the text.
+		const firstLineText = truncateToWidth(firstLine, visibleWidth(stripTerminalSequences(firstLine).trimEnd()), "");
+		const preview = lines.length > 1 ? `${firstLineText}${theme.fg("thinkingText", "…")}` : firstLineText;
+		return [" ".repeat(this.paddingX) + truncateToWidth(label + preview, contentWidth, "…")];
+	}
+
+	invalidate(): void {
+		this.markdown.invalidate();
+	}
 }
 
 /**
@@ -41,6 +77,14 @@ export class AssistantMessageComponent extends Container {
 	private messageId?: string;
 	private timestamp?: string;
 	private thinkingVisibilityOverrides = new Map<number, boolean>();
+	/** The shown (not hidden) thinking runs of the last update: their component in `contentContainer`, and run index. */
+	private shownThinkingRuns = new Map<Component, number>();
+	/**
+	 * Called when a click shrank a thinking run, with the run's first line within the message, so the host can keep
+	 * it in view: a run reaching above the viewport would otherwise shrink out of it.
+	 */
+	onClickShrink?: (component: Component, top: number) => void;
+	private lastRenderWidth?: number;
 	private markdownSlots: MarkdownSlot[] = [];
 	private zoneLines?: { source: readonly string[]; lines: string[] };
 
@@ -104,7 +148,46 @@ export class AssistantMessageComponent extends Container {
 		}
 	}
 
+	/**
+	 * Hide each shown thinking run that ends within the first `lineCount` lines of the last render, as clicking it
+	 * does, so it shows only its label. Returns how many lines the message lost, so a caller can keep the content
+	 * after it in place.
+	 */
+	collapseThinkingAbove(lineCount: number): number {
+		if (!this.lastMessage || this.lastRenderWidth === undefined) return 0;
+		const contentTop = this.renderedContentTop();
+		let collapsed = false;
+		for (const { component, top, height } of this.contentContainer.renderedChildRanges()) {
+			if (contentTop + top + height > lineCount) break;
+			const runIndex = this.shownThinkingRuns.get(component);
+			if (runIndex === undefined) continue;
+			this.thinkingVisibilityOverrides.set(runIndex, true);
+			collapsed = true;
+		}
+		if (!collapsed) return 0;
+		const heightBefore = this.render(this.lastRenderWidth).length;
+		this.updateContent(this.lastMessage);
+		return heightBefore - this.render(this.lastRenderWidth).length;
+	}
+
+	/** First line of `component`, a block of this message, in the last render. */
+	private renderedTopOf(component: Component): number | undefined {
+		for (const range of this.contentContainer.renderedChildRanges()) {
+			if (range.component === component) return this.renderedContentTop() + range.top;
+		}
+		return undefined;
+	}
+
+	/** First line of the content blocks in the last render. */
+	private renderedContentTop(): number {
+		for (const range of this.renderedChildRanges()) {
+			if (range.component === this.contentContainer) return range.top;
+		}
+		return 0;
+	}
+
 	override render(width: number): readonly string[] {
+		this.lastRenderWidth = width;
 		const lines = super.render(width);
 		if (this.hasToolCalls || lines.length === 0) {
 			return lines;
@@ -120,12 +203,35 @@ export class AssistantMessageComponent extends Container {
 		return this.zoneLines.lines;
 	}
 
+	private createThinkingMarkdown(thinking: string, paddingX: number): Markdown {
+		return new Markdown(
+			thinking,
+			paddingX,
+			0,
+			this.markdownTheme,
+			{
+				color: (text: string) => theme.fg("thinkingText", text),
+				italic: true,
+			},
+			{
+				transform: createMarkdownTransform(
+					"assistant-thinking",
+					() => this.isStreaming,
+					this.markdownTransformers,
+					this.messageId,
+					this.timestamp,
+				),
+			},
+		);
+	}
+
 	updateContent(message: AssistantMessage, isStreaming = this.isStreaming): void {
 		this.lastMessage = message;
 		this.isStreaming = isStreaming;
 
 		// Clear content container
 		this.contentContainer.clear();
+		this.shownThinkingRuns.clear();
 		const previousSlots = this.markdownSlots;
 		this.markdownSlots = [];
 		const markdownBlock = (kind: MarkdownSlot["kind"], text: string, create: () => Markdown): Markdown => {
@@ -192,45 +298,27 @@ export class AssistantMessageComponent extends Container {
 
 				const runIndex = thinkingRunIndex++;
 				const hidden = this.thinkingVisibilityOverrides.get(runIndex) ?? this.hideThinkingBlock;
-				// A hidden run with an empty label renders nothing, including no spacing.
-				if (hidden && !this.hiddenThinkingLabel.trim()) {
-					continue;
-				}
 				const thinking = thinkingBlocks.join("\n\n");
+				// A hidden run keeps its first line, so collapsing it never hides what the model was thinking about.
+				// The preview renders without padding: ThinkingPreview pads the line it builds from it.
 				const thinkingComponent = hidden
-					? new Text(theme.italic(theme.fg("thinkingText", this.hiddenThinkingLabel)), this.outputPad, 0)
-					: markdownBlock(
-							"thinking",
-							thinking,
-							() =>
-								new Markdown(
-									thinking,
-									this.outputPad,
-									0,
-									this.markdownTheme,
-									{
-										color: (text: string) => theme.fg("thinkingText", text),
-										italic: true,
-									},
-									{
-										transform: createMarkdownTransform(
-											"assistant-thinking",
-											() => this.isStreaming,
-											this.markdownTransformers,
-											this.messageId,
-											this.timestamp,
-										),
-									},
-								),
-						);
-				addVisibleChild(
-					new MouseRegion(thinkingComponent, (event) => {
-						if (event.type !== "click" || event.button !== "left") return undefined;
-						this.thinkingVisibilityOverrides.set(runIndex, !hidden);
-						if (this.lastMessage) this.updateContent(this.lastMessage);
-						return { handled: true };
-					}),
-				);
+					? new ThinkingPreview(
+							markdownBlock("thinkingPreview", thinking, () => this.createThinkingMarkdown(thinking, 0)),
+							this.hiddenThinkingLabel,
+							this.outputPad,
+						)
+					: markdownBlock("thinking", thinking, () => this.createThinkingMarkdown(thinking, this.outputPad));
+				const thinkingRegion: Component = new MouseRegion(thinkingComponent, (event) => {
+					if (event.type !== "click" || event.button !== "left") return undefined;
+					// Hiding shrinks the run to one line; read its position before the update replaces it.
+					const runTop = hidden ? undefined : this.renderedTopOf(thinkingRegion);
+					this.thinkingVisibilityOverrides.set(runIndex, !hidden);
+					if (this.lastMessage) this.updateContent(this.lastMessage);
+					if (runTop !== undefined) this.onClickShrink?.(this, runTop);
+					return { handled: true };
+				});
+				if (!hidden) this.shownThinkingRuns.set(thinkingRegion, runIndex);
+				addVisibleChild(thinkingRegion);
 				// Add spacing only when another visible assistant content block follows.
 				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
 				needsSpacer = true;

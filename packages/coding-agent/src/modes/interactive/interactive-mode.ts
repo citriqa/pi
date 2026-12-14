@@ -2239,9 +2239,9 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Collapse the tool rows that end at least `SCROLLED_OUT_COLLAPSE_MARGIN` viewport heights above the fullscreen
-	 * transcript's viewport to their header line. Positions come from the last frame's render, which the queued pass
-	 * runs right after.
+	 * Collapse what ends at least `SCROLLED_OUT_COLLAPSE_MARGIN` viewport heights above the fullscreen transcript's
+	 * viewport: tool rows to their header line, and thinking runs to their first line, also in an assistant message that
+	 * reaches below that line. Positions come from the last frame's render, which the queued pass runs right after.
 	 */
 	private collapseContentAboveViewport(): void {
 		const transcript = this.transcriptScrollView;
@@ -2263,6 +2263,8 @@ export class InteractiveMode {
 				// Collapsed rows in a run stack line by line; a blank line keeps the run apart from what precedes it.
 				const separated = !(previous instanceof ToolExecutionComponent && previous.isCollapsed);
 				if (componentTop + height <= collapseLine) removedLines += component.collapse(separated);
+			} else if (component instanceof AssistantMessageComponent) {
+				removedLines += component.collapseThinkingAbove(collapseLine - componentTop);
 			}
 			// Content that renders nothing, such as an assistant message with only tool calls, separates nothing.
 			if (height > 0) previous = component;
@@ -3780,6 +3782,7 @@ export class InteractiveMode {
 						this.outputPad,
 						this.getMarkdownTransformers(),
 					);
+					this.streamingComponent.onClickShrink = this.keepClickShrunkInView;
 					this.streamingMessage = event.message;
 					this.chatContainer.addChild(this.streamingComponent);
 					this.streamingComponent.updateContent(this.streamingMessage, true);
@@ -4279,6 +4282,7 @@ export class InteractiveMode {
 					options?.messageId,
 					options?.timestamp,
 				);
+				assistantComponent.onClickShrink = this.keepClickShrunkInView;
 				this.chatContainer.addChild(assistantComponent);
 				break;
 			}

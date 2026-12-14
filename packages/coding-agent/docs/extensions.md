@@ -2934,7 +2934,7 @@ ctx.ui.setFooter(undefined);  // Restore built-in footer
 ctx.ui.setHeader((tui, theme) => new Text(theme.fg("accent", "my-project"), 0, 0));
 ctx.ui.setHeader(undefined);  // Restore built-in header
 
-// Label shown for hidden thinking blocks
+// Label shown before the first line of hidden thinking blocks
 ctx.ui.setHiddenThinkingLabel("Reasoning...");
 ctx.ui.setHiddenThinkingLabel();  // Restore default
 
