@@ -2642,11 +2642,16 @@ Custom editors and `ctx.ui.custom()` components receive `keybindings: Keybinding
 - Reuse `context.lastComponent` when the same component instance can be updated in place.
 - Use `renderShell: "self"` only when the default boxed shell gets in the way. In self-shell mode the tool is responsible for its own framing, padding, and background.
 
+#### renderCollapsed
+
+In the fullscreen transcript, a tool row that scrolls half a screen above the viewport collapses; a click restores it. By default it collapses to the first line of the row with visible text, usually the call header. `renderCollapsed(result, theme, context)` replaces that line: Pi shows each line the returned component renders, cut to the width, with the row's background and padding. `result` is `undefined` until the tool reports one; read the arguments from `context.args`. Keep it to a few lines that summarize what the call did when the header alone says little, as codemode does by listing the tools a script called.
+
 #### Fallback
 
 If a slot renderer is not defined or throws:
 - `renderCall`: Shows the tool name
 - `renderResult`: Shows raw text from `content`
+- `renderCollapsed`: Shows the first line of the row with visible text
 
 ### Dynamic Tool Loading
 

@@ -2240,8 +2240,9 @@ export class InteractiveMode {
 
 	/**
 	 * Collapse what ends at least `SCROLLED_OUT_COLLAPSE_MARGIN` viewport heights above the fullscreen transcript's
-	 * viewport: tool rows to their header line, and thinking runs to their first line, also in an assistant message that
-	 * reaches below that line. Positions come from the last frame's render, which the queued pass runs right after.
+	 * viewport: tool rows to their header line (or what their `renderCollapsed` shows), and thinking runs to their first
+	 * line, also in an assistant message that reaches below that line. Positions come from the last frame's render,
+	 * which the queued pass runs right after.
 	 */
 	private collapseContentAboveViewport(): void {
 		const transcript = this.transcriptScrollView;

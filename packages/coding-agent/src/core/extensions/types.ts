@@ -689,11 +689,26 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		theme: Theme,
 		context: ToolRenderContext<TState, Static<TParams>>,
 	) => Component;
+
+	/**
+	 * Custom display of a row collapsed after it scrolled out of the fullscreen transcript. Each line the component
+	 * renders is shown with the row's background and padding, cut to the width. Without it, a collapsed row shows the
+	 * first line of its regular display. `result` is undefined until the tool reports one; the call's arguments are
+	 * `context.args`, as in `renderResult`.
+	 *
+	 * Declared as a method, unlike the slots above: method parameters are checked bivariantly, so a definition with
+	 * specific parameters stays assignable to `ToolDefinition<any, any, any>` while `context.args` keeps its type.
+	 */
+	renderCollapsed?(
+		result: AgentToolResult<TDetails> | undefined,
+		theme: Theme,
+		context: ToolRenderContext<TState, Static<TParams>>,
+	): Component;
 }
 
 type AnyToolDefinition = ToolDefinition<any, any, any>;
 
-export type ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderResult">;
+export type ToolRenderers = Pick<AnyToolDefinition, "renderShell" | "renderCall" | "renderResult" | "renderCollapsed">;
 
 /**
  * Chooses how calls to a tool are drawn, including tools that are not registered. `next()` returns
