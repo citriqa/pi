@@ -99,6 +99,8 @@ export class ToolExecutionComponent extends Container {
 	private lastRenderWidth = 0;
 	/** The component showing the row's result, if any: the body whose clicks toggle the expansion. */
 	private resultDisplay?: Component;
+	/** The tool's `renderCollapsed` output, if it has one. */
+	private collapsedRendererComponent?: Component;
 	/** Background of the row's default shell for its current state, also used for collapsed lines. */
 	private rowBg: ThemeBg = "toolPendingBg";
 	/**
@@ -342,11 +344,12 @@ export class ToolExecutionComponent extends Container {
 
 	/**
 	 * The row as shown: in full, or collapsed, after a blank line when `collapsedSeparated`. Collapsed, the row shows
-	 * its first line with visible text, which is the call's header. Rows without visible text stay as they are.
+	 * the tool's `renderCollapsed` lines, else the first line with visible text, which is the call's header. Rows
+	 * without visible text stay as they are.
 	 */
 	private displayedLines(rowLines: readonly string[], width: number): readonly string[] {
 		if (!this.isCollapsed) return rowLines;
-		const lines = this.collapsedHeaderLines(rowLines, width);
+		const lines = this.renderCollapsedLines(width) ?? this.collapsedHeaderLines(rowLines, width);
 		if (lines === undefined) return rowLines;
 		return this.collapsedSeparated ? ["", ...lines] : lines;
 	}
@@ -381,6 +384,31 @@ export class ToolExecutionComponent extends Container {
 			this.unwrappedCallHeader = { displayUpdate: this.displayUpdate, line: text };
 		}
 		return this.unwrappedCallHeader.line;
+	}
+
+	private updateCollapsedRenderer(): void {
+		const renderer = this.toolDefinition?.renderCollapsed;
+		if (!renderer) return;
+		try {
+			this.collapsedRendererComponent = renderer(
+				this.result && { content: this.result.content as any, details: this.result.details },
+				theme,
+				this.getRenderContext(this.collapsedRendererComponent),
+			);
+		} catch {
+			// Like a failing call or result renderer, fall back to the built-in collapsed display: the header line.
+			this.collapsedRendererComponent = undefined;
+		}
+	}
+
+	/**
+	 * The tool's `renderCollapsed` lines in the default shell's padding and background, each cut to the width rather
+	 * than wrapped. Undefined without that renderer or when it renders nothing.
+	 */
+	private renderCollapsedLines(width: number): string[] | undefined {
+		const lines = this.collapsedRendererComponent?.render(this.collapsedContentWidth(width));
+		if (!lines || lines.length === 0) return undefined;
+		return lines.map((line) => this.frameCollapsedLine(line, width));
 	}
 
 	/** Width inside the default shell's horizontal padding. */
@@ -547,6 +575,7 @@ export class ToolExecutionComponent extends Container {
 			hasContent = true;
 		}
 		this.rowBg = rowBg;
+		this.updateCollapsedRenderer();
 
 		const previousImages = this.imageComponents;
 		const previousSources = this.imageSources;

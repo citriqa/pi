@@ -130,4 +130,109 @@ describe("codemode renderer", () => {
 		expect(text()).toContain("Took 5.1s");
 		expect(text()).not.toContain("Elapsed");
 	});
+
+	describe("collapsed", () => {
+		const tui = { requestRender: () => {} } as unknown as TUI;
+		const header = { type: "text" as const, text: "Script completed\nWall time 2.1 seconds\nOutput:\n" };
+		const collapsedLines = (
+			content: AgentToolResult<CodemodeToolDetails | undefined>["content"],
+			calls: CodemodeToolDetails["calls"] = [],
+			width = 120,
+		) => {
+			const component = new ToolExecutionComponent(
+				"codemode",
+				"call",
+				{ code: "" },
+				{},
+				codemodeRenderers,
+				tui,
+				"/",
+			);
+			component.markExecutionStarted();
+			component.updateResult({ content, details: { calls }, isError: false, durationMs: 2_100 }, false);
+			component.render(width);
+			component.collapse(false);
+			return component.render(width).map((line) => stripVTControlCharacters(line).trim());
+		};
+
+		it("shows each tool the script called on its own line", () => {
+			expect(
+				collapsedLines(
+					[header, { type: "text", text: "done" }],
+					[
+						{ id: "call/1", name: "read", args: '{"path":"a"}', status: "ok", durationMs: 5 },
+						{ id: "call/2", name: "bash", args: '{"command":"ls"}', status: "error", durationMs: 12 },
+					],
+				),
+			).toEqual(['✓ read {"path":"a"} 5ms', '✗ bash {"command":"ls"} 12ms']);
+		});
+
+		it("cuts call lines only at the width, not at the collapsed argument limit", () => {
+			const args = JSON.stringify({ command: "x".repeat(100) });
+			expect(collapsedLines([header], [{ id: "call/1", name: "bash", args, status: "ok" }], 200)).toEqual([
+				`✓ bash ${args}`,
+			]);
+		});
+
+		it("cuts call lines at the current width after a resize", () => {
+			const component = new ToolExecutionComponent(
+				"codemode",
+				"call",
+				{ code: "" },
+				{},
+				codemodeRenderers,
+				tui,
+				"/",
+			);
+			const args = JSON.stringify({ command: "x".repeat(60) });
+			component.markExecutionStarted();
+			component.updateResult(
+				{
+					content: [header],
+					details: { calls: [{ id: "call/1", name: "bash", args, status: "ok" }] },
+					isError: false,
+				},
+				false,
+			);
+			component.render(120);
+			component.collapse(false);
+			const at = (width: number) => component.render(width).map((line) => stripVTControlCharacters(line).trim());
+			expect(at(120)).toEqual([`✓ bash ${args}`]);
+			expect(at(30)).toEqual(['✓ bash {"command":"xxxxxxxx…']);
+			expect(at(120)).toEqual([`✓ bash ${args}`]);
+		});
+
+		it("lists at most five lines, counting earlier calls when there are more", () => {
+			const calls = (count: number): CodemodeToolDetails["calls"] =>
+				Array.from({ length: count }, (_, index) => ({
+					id: `call/${index + 1}`,
+					name: `tool${index + 1}`,
+					args: "",
+					status: "ok" as const,
+				}));
+			expect(collapsedLines([header], calls(5))).toEqual(["✓ tool1", "✓ tool2", "✓ tool3", "✓ tool4", "✓ tool5"]);
+			expect(collapsedLines([header], calls(7))).toEqual([
+				"... (3 earlier calls)",
+				"✓ tool4",
+				"✓ tool5",
+				"✓ tool6",
+				"✓ tool7",
+			]);
+		});
+
+		it("shows the title and the final result line when the script called no tools", () => {
+			expect(
+				collapsedLines([header, { type: "text", text: "==> text 1/2 <==\nfirst\n==> text 2/2 <==\nlast" }]),
+			).toEqual(["codemode last"]);
+			expect(
+				collapsedLines([header, { type: "text", text: "result\n<console_output>\nlogged\n</console_output>" }]),
+			).toEqual(["codemode result"]);
+			expect(
+				collapsedLines([header, { type: "text", text: "<console_output>\nonly logged\n</console_output>" }]),
+			).toEqual(["codemode only logged"]);
+			expect(
+				collapsedLines([header, { type: "text", text: "a long final line that does not fit" }], [], 30),
+			).toEqual(["codemode a long final line …"]);
+		});
+	});
 });
